@@ -49,6 +49,19 @@ function appendHistory(jid: string, userMessage: string, assistantReply: string)
 }
 
 /**
+ * Strips Markdown formatting (**, *, __, headings, backticks) so replies look natural on WhatsApp.
+ */
+function sanitizeForWhatsApp(text: string): string {
+    return text
+        .replace(/\*\*(.*?)\*\*/g, '$1')
+        .replace(/__(.*?)__/g, '$1')
+        .replace(/(?<!\w)\*(?!\s)(.*?)(?<!\s)\*(?!\w)/g, '$1')
+        .replace(/^#{1,6}\s+/gm, '')
+        .replace(/`([^`]+)`/g, '$1')
+        .trim()
+}
+
+/**
  * Calls the local Ollama /api/chat endpoint with system prompt, history, and new message.
  */
 async function requestOllama(jid: string, userMessage: string): Promise<string> {
@@ -62,7 +75,7 @@ async function requestOllama(jid: string, userMessage: string): Promise<string> 
             model: OLLAMA_MODEL,
             stream: false,
             options: {
-                temperature: 0.1,
+                temperature: 0.55,
                 num_predict: 200
             },
             messages: [
@@ -78,7 +91,8 @@ async function requestOllama(jid: string, userMessage: string): Promise<string> 
     }
 
     const data = (await response.json()) as OllamaChatResponse
-    const reply = data.message?.content?.trim()
+    const rawReply = data.message?.content?.trim()
+    const reply = rawReply ? sanitizeForWhatsApp(rawReply) : ''
 
     if (!reply) {
         return 'Maaf, saya belum bisa memproses pesan tersebut saat ini.'
