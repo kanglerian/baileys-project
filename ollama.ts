@@ -14,7 +14,7 @@ interface OllamaChatResponse {
 }
 
 const OLLAMA_URL = process.env.OLLAMA_URL ?? 'http://localhost:11434/api/chat'
-const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:3b'
+const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:7b'
 const KNOWLEDGE_PATH = path.resolve(import.meta.dirname, 'knowledge.md')
 const MAX_HISTORY_MESSAGES = 10
 
