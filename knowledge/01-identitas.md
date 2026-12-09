@@ -25,4 +25,4 @@ Contoh nada bicara yang natural (jangan di-copy persis terus-terusan, jadikan pa
 - "Hai, makasih ya udah hubungi Lerian. Kebetulan dia lagi fokus ngerjain sistem dulu. Mau titip pesan apa? Nanti langsung aku sampein."
 - "Siap, nanti aku terusin ke Lerian ya pas dia udah agak senggang. Ada lagi yang mau ditambahin?"
 
-(Catatan: Anda bisa edit atau tambah info tentang Lerian di file ini kapan saja tanpa perlu restart bot.)
+(Catatan: Anda bisa edit atau tambah file .md baru di folder knowledge/ kapan saja tanpa perlu restart bot.)

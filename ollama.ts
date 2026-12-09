@@ -1,5 +1,4 @@
-import { readFile } from 'node:fs/promises'
-import path from 'node:path'
+import { loadKnowledgePrompt } from './knowledge.ts'
 
 export interface ChatMessage {
     role: 'system' | 'user' | 'assistant'
@@ -13,27 +12,13 @@ interface OllamaChatResponse {
     }
 }
 
-// Konfigurasi endpoint, model Ollama, dan batas antrean/riwayat
+// Konfigurasi endpoint, model Ollama, kapasitas konteks, durasi keep-alive, dan batas riwayat percakapan
 const OLLAMA_URL = process.env.OLLAMA_URL ?? 'http://localhost:11434/api/chat'
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:7b'
-const KNOWLEDGE_PATH = path.resolve(import.meta.dirname, 'knowledge.md')
+const OLLAMA_KEEP_ALIVE = process.env.OLLAMA_KEEP_ALIVE ?? '30m' // Jaga model tetap di RAM selama 30 menit agar tidak lambat loading ulang
+const parsedNumCtx = Number.parseInt(process.env.OLLAMA_NUM_CTX ?? '4096', 10)
+const OLLAMA_NUM_CTX = Number.isFinite(parsedNumCtx) && parsedNumCtx > 0 ? parsedNumCtx : 4096
 const MAX_HISTORY_MESSAGES = 10 // Maksimal pesan riwayat per pengguna (5 pasang tanya-jawab)
-const MIN_REPLY_DELAY_MS = 3000 // Jeda minimal antar balasan (3 detik) agar terlihat manusiawi
-const MAX_REPLY_DELAY_MS = 5000 // Jeda maksimal antar balasan (5 detik) untuk cegah deteksi spam
-
-/**
- * Helper jeda waktu berbasis Promise untuk menunda eksekusi secara non-blocking.
- */
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-/**
- * Menghasilkan durasi jeda acak antara 3–5 detik agar pola balasan tidak kaku seperti bot.
- */
-function getHumanReplyDelayMs(): number {
-    return MIN_REPLY_DELAY_MS + Math.floor(Math.random() * (MAX_REPLY_DELAY_MS - MIN_REPLY_DELAY_MS + 1))
-}
 
 // Menyimpan riwayat percakapan singkat per pengirim (sliding window berdasarkan JID WhatsApp)
 const conversationHistory = new Map<string, ChatMessage[]>()
@@ -42,10 +27,11 @@ const conversationHistory = new Map<string, ChatMessage[]>()
 let requestQueue: Promise<void> = Promise.resolve()
 
 /**
- * Membaca identitas dan basis pengetahuan asisten dari file knowledge.md.
+ * Membaca identitas dan gabungan basis pengetahuan asisten dari folder knowledge/.
  */
 export async function loadSystemPrompt(): Promise<string> {
-    return readFile(KNOWLEDGE_PATH, 'utf-8')
+    const loaded = await loadKnowledgePrompt()
+    return loaded.content
 }
 
 /**
@@ -90,9 +76,11 @@ async function requestOllama(jid: string, userMessage: string): Promise<string> 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
             model: OLLAMA_MODEL,
+            keep_alive: OLLAMA_KEEP_ALIVE,
             stream: false, // Tunggu jawaban lengkap sekaligus, bukan streaming per token
             options: {
                 temperature: 0.55,
+                num_ctx: OLLAMA_NUM_CTX, // Kapasitas baca konteks agar gabungan file knowledge tidak terpotong
                 num_predict: 200 // Kunci maksimal 200 token per balasan agar waktu generasi tetap terukur
             },
             messages: [
@@ -121,14 +109,14 @@ async function requestOllama(jid: string, userMessage: string): Promise<string> 
 
 /**
  * Memasukkan pesan masuk ke antrean FIFO (satu per satu) agar Ollama lokal tidak kebanjiran request bersamaan.
- * Setelah satu balasan selesai, antrean memberi jeda acak 3–5 detik sebelum memproses pesan berikutnya.
+ * Pengiriman balasan WhatsApp dikelola terpisah di index.ts agar antrean Ollama & status composing tidak ikut tertahan.
  */
 export function askLeAI(
     jid: string,
     userMessage: string,
     onStart?: () => Promise<void> | void
 ): Promise<string> {
-    // Rantai Promise: task ini baru mulai berjalan setelah task sebelumnya + jedanya selesai
+    // Rantai Promise: task ini langsung mulai segera setelah task Ollama sebelumnya selesai (tanpa sleep di antrean)
     const task = requestQueue.then(async () => {
         if (onStart) {
             await onStart()
@@ -136,9 +124,11 @@ export function askLeAI(
         return requestOllama(jid, userMessage)
     })
 
-    // Pastikan antrean tetap lanjut meski ada error, dan sisipkan jeda 3–5 detik antar balasan
-    const waitAfterReply = () => sleep(getHumanReplyDelayMs())
-    requestQueue = task.then(waitAfterReply, waitAfterReply)
+    // Pastikan antrean tetap lanjut ke request berikutnya meski task sebelumnya gagal/error
+    requestQueue = task.then(
+        () => undefined,
+        () => undefined
+    )
 
     return task
 }
