@@ -1,3 +1,13 @@
+/**
+ * ============================================================================
+ * FILE: index.ts
+ * FUNGSI: Pintu utama bot WhatsApp (Baileys).
+ *         Mengurus login QR, menyaring chat pribadi, menggabungkan chat
+ *         beruntun (debounce), mencegah spam (rate limit), memanggil AI,
+ *         lalu mengirim balasannya ke WhatsApp.
+ * ============================================================================
+ */
+
 import makeWASocket, {
     DisconnectReason,
     useMultiFileAuthState,
@@ -7,70 +17,124 @@ import { Boom } from '@hapi/boom'
 import qrcode from 'qrcode-terminal'
 import { askLeAI } from './ollama.ts'
 
-// Konfigurasi debounce, batas panjang input, jeda balasan, dan rate limit per nomor
-const DEBOUNCE_MS = 5000 // Waktu tunggu (5 detik) untuk menggabungkan chat beruntun dari pengirim yang sama
-const MAX_INPUT_CHARS = 500 // Batas maksimal karakter pesan masuk yang dikirim ke Ollama
-const MIN_REPLY_DELAY_MS = 0 // Jeda minimal sebelum kirim balasan (0 = langsung kirim; ubah misal ke 2000 jika ingin jeda)
-const MAX_REPLY_DELAY_MS = 0 // Jeda maksimal sebelum kirim balasan (0 = langsung kirim; ubah misal ke 4000 jika ingin jeda)
-const RATE_LIMIT_WINDOW_MS = 60_000 // Jendela waktu rate limit per nomor (1 menit)
-const RATE_LIMIT_MAX_REQUESTS = 5 // Maksimal request per nomor dalam satu jendela waktu
-const RATE_LIMIT_CLEANUP_THRESHOLD = 500 // Bersihkan entri rate limit lama jika jumlah nomor melebihi batas ini
+// ============================================================================
+// 1. KONFIGURASI UTAMA BOT (SILAKAN UBAH ANGKA DI SINI SESUAI KEBUTUHAN)
+// Catatan: 1000 ms (milidetik) = 1 detik. Penulisan 60_000 sama dengan 60000.
+// ============================================================================
 
-// Struktur data sementara untuk menampung bubble chat sebelum digabung dan diproses
+const DEBOUNCE_MS = 5000 // Tunggu 5 detik untuk menggabungkan beberapa bubble chat beruntun
+const MAX_INPUT_CHARS = 500 // Maksimal 500 karakter pertama yang dikirim ke AI (hemat beban komputer)
+
+const MIN_REPLY_DELAY_MS = 0 // Jeda minimal sebelum kirim balasan (0 = langsung kirim begitu teks AI jadi)
+const MAX_REPLY_DELAY_MS = 0 // Jeda maksimal sebelum kirim balasan (ubah misal ke 2000-4000 jika ingin jeda)
+
+const RATE_LIMIT_WINDOW_MS = 60_000 // Jendela waktu hitung anti-spam: 60 detik (1 menit)
+const RATE_LIMIT_MAX_REQUESTS = 5 // Maksimal 5 kali balasan AI per nomor dalam 1 menit
+const RATE_LIMIT_CLEANUP_THRESHOLD = 500 // Bersihkan data nomor lama jika sudah lebih dari 500 nomor
+
+// ============================================================================
+// 2. TIPE DATA TYPESCRIPT (TYPE & INTERFACE)
+// Catatan belajar .ts:
+// - "type Nama = ..." memberi nama singkat untuk tipe data bawaan yang panjang.
+// - "interface" mendeskripsikan bentuk objek supaya kita tidak salah ketik nama properti.
+// ============================================================================
+
+/** Tipe koneksi aktif WhatsApp dari library Baileys */
+type WhatsAppSocket = ReturnType<typeof makeWASocket>
+
+/** Tipe penanda timer dari fungsi setTimeout */
+type TimerHandle = ReturnType<typeof setTimeout>
+
+/** Tempat menampung bubble chat sementara sebelum digabung menjadi 1 pertanyaan */
 interface PendingChatBuffer {
-    messages: string[]
-    totalChars: number
-    lastMessage: WAMessage
-    timer: ReturnType<typeof setTimeout>
+    messages: string[] // Kumpulan teks bubble yang masuk beruntun
+    totalChars: number // Total panjang huruf yang sudah tertampung
+    lastMessage: WAMessage // Objek pesan terakhir (dipakai agar bot me-reply bubble paling bawah)
+    timer: TimerHandle // Hitung mundur 5 detik (di-reset kalau ada bubble baru masuk)
 }
 
-// Menyimpan jejak waktu request per nomor untuk mencegah spam
+/** Catatan riwayat waktu chat per nomor untuk fitur anti-spam */
 interface RateLimitEntry {
-    timestamps: number[]
-    warnedUntil: number
+    timestamps: number[] // Daftar waktu (dalam milidetik) kapan saja nomor ini diproses AI
+    warnedUntil: number // Batas waktu blokir; selama belum lewat, jangan kirim pesan peringatan berulang
 }
 
+/** Hasil pengecekan apakah suatu nomor boleh lanjut atau sedang kena batas spam */
 interface RateLimitResult {
-    allowed: boolean
-    shouldWarn: boolean
-    retryAfterMs: number
+    allowed: boolean // true = boleh diproses AI, false = ditahan karena terlalu cepat
+    shouldWarn: boolean // true = kirim pesan teguran sopan (cukup 1 kali saja)
+    retryAfterMs: number // Sisa waktu tunggu (milidetik) sampai nomor boleh chat lagi
 }
 
-// Menyimpan buffer pesan per nomor/JID pengirim agar pesan beruntun bisa digabung menjadi satu prompt
+/** Opsi tambahan saat mengirim pesan balasan ke WhatsApp */
+interface ReplySendOptions {
+    composingStartedAt?: number // Waktu saat tulisan "sedang mengetik..." mulai ditampilkan
+    clearTypingAfterSend?: boolean // Apakah status "sedang mengetik..." perlu dimatikan setelah kirim
+    logLabel?: string // Label catatan di terminal (default: "OUT")
+}
+
+// ============================================================================
+// 3. PENYIMPANAN SEMENTARA DI MEMORI (STATE)
+// ============================================================================
+
+// Menampung bubble chat per nomor WA selama masa tunggu debounce (5 detik)
 const pendingBuffers = new Map<string, PendingChatBuffer>()
 
-// Menyimpan riwayat timestamp request per nomor/JID untuk rate limiting (sliding window)
+// Menyimpan hitungan rate limit per nomor WA
 const rateLimitStore = new Map<string, RateLimitEntry>()
 
-// Antrean pengiriman balasan WhatsApp terpisah agar jeda 3–5 detik tidak memblokir antrean Ollama
+// Antrean khusus pengiriman pesan ke WhatsApp (terpisah dari antrean mikir AI)
 let sendQueue: Promise<void> = Promise.resolve()
 let lastReplySentAt = 0
 
+// ============================================================================
+// 4. BAGIAN A — PENYARING PESAN MASUK
+// ============================================================================
+
 /**
- * Helper jeda waktu berbasis Promise untuk menunda eksekusi secara non-blocking.
+ * Memastikan bot HANYA membalas chat pribadi dari orang lain.
+ * Pesan dari diri sendiri, pembaruan Story/Status, Grup, dan Saluran (Channel) diabaikan.
  */
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms))
+function isPrivateIncomingChat(m: WAMessage): boolean {
+    const jid = m.key.remoteJid
+
+    if (m.key.fromMe || !jid) return false
+    if (jid === 'status@broadcast') return false
+    if (jid.endsWith('@g.us')) return false // @g.us = grup WhatsApp
+    if (jid.endsWith('@newsletter')) return false // @newsletter = saluran/channel WhatsApp
+
+    return true
 }
 
 /**
- * Menghasilkan durasi jeda acak antara MIN_REPLY_DELAY_MS dan MAX_REPLY_DELAY_MS.
- * Jika disetel 0, balasan langsung dikirim begitu teks dari Ollama selesai.
+ * Mengambil isi tulisan dari berbagai jenis pesan WhatsApp
+ * (chat teks biasa, teks yang me-reply pesan lain, atau caption pada foto/video).
  */
-function getHumanReplyDelayMs(): number {
-    const min = Math.max(0, MIN_REPLY_DELAY_MS)
-    const max = Math.max(min, MAX_REPLY_DELAY_MS)
-    if (max === 0) return 0
-    return min + Math.floor(Math.random() * (max - min + 1))
+function extractMessageText(m: WAMessage): string | null {
+    const rawText =
+        m.message?.conversation ||
+        m.message?.extendedTextMessage?.text ||
+        m.message?.imageMessage?.caption ||
+        m.message?.videoMessage?.caption ||
+        ''
+
+    const trimmed = rawText.trim()
+    return trimmed.length > 0 ? trimmed : null
 }
 
+// ============================================================================
+// 5. BAGIAN B — ANTI-SPAM (RATE LIMIT PER NOMOR)
+// ============================================================================
+
 /**
- * Menghapus entri rate limit yang sudah kedaluwarsa agar Map tidak membengkak di memori.
+ * Menghapus catatan nomor lama yang sudah lewat dari 1 menit agar memori RAM tetap bersih.
  */
 function pruneExpiredRateLimits(now: number): void {
     for (const [jid, entry] of rateLimitStore.entries()) {
         const activeTimestamps = entry.timestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS)
-        if (activeTimestamps.length === 0 && now >= entry.warnedUntil) {
+        const isCooldownOver = now >= entry.warnedUntil
+
+        if (activeTimestamps.length === 0 && isCooldownOver) {
             rateLimitStore.delete(jid)
         } else {
             entry.timestamps = activeTimestamps
@@ -79,14 +143,16 @@ function pruneExpiredRateLimits(now: number): void {
 }
 
 /**
- * Mengecek cepat apakah suatu nomor sedang dalam masa blokir rate limit (dan sudah pernah diperingatkan).
- * Dipakai saat pesan masuk agar spammer tidak terus membuat timer debounce baru.
+ * Cek cepat: apakah nomor ini sedang kena blokir spam dan sudah pernah diperingatkan?
+ * Jika iya, chat lanjutannya langsung diabaikan sejak awal tanpa membuat timer baru.
  */
 function isInRateLimitCooldown(jid: string, now = Date.now()): boolean {
     const entry = rateLimitStore.get(jid)
     if (!entry) return false
 
+    // Hanya hitung chat yang terjadi dalam 1 menit terakhir
     entry.timestamps = entry.timestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS)
+
     if (entry.timestamps.length < RATE_LIMIT_MAX_REQUESTS) {
         if (entry.timestamps.length === 0 && now >= entry.warnedUntil) {
             rateLimitStore.delete(jid)
@@ -98,8 +164,7 @@ function isInRateLimitCooldown(jid: string, now = Date.now()): boolean {
 }
 
 /**
- * Mencatat request baru per nomor/JID dengan metode sliding window.
- * Jika melewati batas, request ditolak dan peringatan dikirim maksimal 1 kali per jendela waktu.
+ * Mencatat 1 permintaan baru untuk suatu nomor dan menentukan apakah masih dalam batas wajar.
  */
 function consumeRateLimit(jid: string, now = Date.now()): RateLimitResult {
     if (rateLimitStore.size > RATE_LIMIT_CLEANUP_THRESHOLD) {
@@ -109,11 +174,14 @@ function consumeRateLimit(jid: string, now = Date.now()): RateLimitResult {
     const entry = rateLimitStore.get(jid) ?? { timestamps: [], warnedUntil: 0 }
     entry.timestamps = entry.timestamps.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS)
 
+    // Jika sudah mencapai batas maksimal (5 kali dalam 1 menit), tolak sementara
     if (entry.timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
-        const resetAt = entry.timestamps[0] + RATE_LIMIT_WINDOW_MS
+        const oldestTimestamp = entry.timestamps[0]
+        const resetAt = oldestTimestamp + RATE_LIMIT_WINDOW_MS
         const retryAfterMs = Math.max(0, resetAt - now)
-        const shouldWarn = now >= entry.warnedUntil
 
+        // Peringatan hanya dikirim 1 kali selama masa tunggu belum habis
+        const shouldWarn = now >= entry.warnedUntil
         if (shouldWarn) {
             entry.warnedUntil = resetAt
         }
@@ -122,6 +190,7 @@ function consumeRateLimit(jid: string, now = Date.now()): RateLimitResult {
         return { allowed: false, shouldWarn, retryAfterMs }
     }
 
+    // Masih aman: catat waktu sekarang dan izinkan lanjut ke AI
     entry.timestamps.push(now)
     entry.warnedUntil = 0
     rateLimitStore.set(jid, entry)
@@ -129,41 +198,56 @@ function consumeRateLimit(jid: string, now = Date.now()): RateLimitResult {
     return { allowed: true, shouldWarn: false, retryAfterMs: 0 }
 }
 
+// ============================================================================
+// 6. BAGIAN C — PENGIRIMAN BALASAN & PENGATURAN JEDA
+// ============================================================================
+
+/** Menunggu selama beberapa milidetik tanpa membuat program macet (non-blocking) */
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 /**
- * Mengirim balasan ke WhatsApp melalui antrean kirim terpisah.
- * Menjaga jeda manusiawi 3–5 detik (sejak mulai mengetik dan antar pesan keluar)
- * tanpa menahan antrean Ollama maupun status composing untuk pengirim lain.
+ * Menghitung jeda acak di antara MIN_REPLY_DELAY_MS dan MAX_REPLY_DELAY_MS.
+ * Saat keduanya disetel 0, fungsi ini langsung menghasilkan 0 (tanpa jeda).
+ */
+function getHumanReplyDelayMs(): number {
+    const min = Math.max(0, MIN_REPLY_DELAY_MS)
+    const max = Math.max(min, MAX_REPLY_DELAY_MS)
+    if (max === 0) return 0
+
+    return min + Math.floor(Math.random() * (max - min + 1))
+}
+
+/**
+ * Mengirim pesan balasan ke WhatsApp melalui antrean kirim.
+ * Dipisahkan dari antrean Ollama supaya proses kirim tidak menghambat AI melayani orang berikutnya.
  */
 function enqueueWhatsAppReply(
-    sock: ReturnType<typeof makeWASocket>,
+    sock: WhatsAppSocket,
     remoteJid: string,
     text: string,
     quotedMessage: WAMessage,
-    options?: {
-        composingStartedAt?: number
-        clearTypingAfterSend?: boolean
-        logLabel?: string
-    }
+    options?: ReplySendOptions
 ): Promise<void> {
-    const task = sendQueue.then(async () => {
+    const sendTask = sendQueue.then(async () => {
         const targetDelayMs = getHumanReplyDelayMs()
-        const now = Date.now()
 
-        // Jeda minimal sejak indikator mengetik muncul agar balasan tidak terasa terlalu instan
-        const remainingTypingMs =
-            options?.composingStartedAt !== undefined
-                ? Math.max(0, options.composingStartedAt + targetDelayMs - now)
-                : 0
+        if (targetDelayMs > 0) {
+            const now = Date.now()
+            const remainingTypingMs =
+                options?.composingStartedAt !== undefined
+                    ? Math.max(0, options.composingStartedAt + targetDelayMs - now)
+                    : 0
+            const remainingGapMs =
+                lastReplySentAt > 0
+                    ? Math.max(0, lastReplySentAt + targetDelayMs - now)
+                    : 0
 
-        // Jeda minimal antar balasan keluar ke WhatsApp untuk mengurangi risiko deteksi spam
-        const remainingGapMs =
-            lastReplySentAt > 0
-                ? Math.max(0, lastReplySentAt + targetDelayMs - now)
-                : 0
-
-        const waitMs = Math.max(remainingTypingMs, remainingGapMs)
-        if (waitMs > 0) {
-            await sleep(waitMs)
+            const waitMs = Math.max(remainingTypingMs, remainingGapMs)
+            if (waitMs > 0) {
+                await sleep(waitMs)
+            }
         }
 
         await sock.sendMessage(remoteJid, { text }, { quoted: quotedMessage })
@@ -173,61 +257,45 @@ function enqueueWhatsAppReply(
             await sock.sendPresenceUpdate('paused', remoteJid).catch(() => undefined)
         }
 
-        console.log(`[${options?.logLabel ?? 'OUT'}] ${remoteJid}: ${text}`)
+        const label = options?.logLabel ?? 'OUT'
+        console.log(`[${label}] ${remoteJid}: ${text}`)
     })
 
-    // Pastikan antrean kirim tetap lanjut walau satu pengiriman gagal
-    sendQueue = task.then(
-        () => undefined,
-        () => undefined
-    )
+    // Pastikan antrean kirim tetap jalan terus walaupun ada 1 pengiriman yang gagal
+    const ignoreResult = () => undefined
+    sendQueue = sendTask.then(ignoreResult, ignoreResult)
 
-    return task
+    return sendTask
 }
 
-/**
- * Memastikan hanya chat pribadi dari orang lain yang dibalas (abaikan pesan sendiri, status, grup, dan channel).
- */
-function isPrivateIncomingChat(m: WAMessage): boolean {
-    const jid = m.key.remoteJid
-    if (m.key.fromMe || !jid) return false
-    if (jid === 'status@broadcast') return false
-    if (jid.endsWith('@g.us') || jid.endsWith('@newsletter')) return false
-    return true
-}
+// ============================================================================
+// 7. BAGIAN D — PEMROSESAN CHAT & DEBOUNCE (GABUNG BUBBLE BERUNTUN)
+// ============================================================================
 
 /**
- * Mengambil isi teks dari berbagai tipe pesan WhatsApp (teks biasa, balasan, atau caption gambar/video).
- */
-function extractMessageText(m: WAMessage): string | null {
-    const text =
-        m.message?.conversation ||
-        m.message?.extendedTextMessage?.text ||
-        m.message?.imageMessage?.caption ||
-        m.message?.videoMessage?.caption ||
-        ''
-
-    const trimmed = text.trim()
-    return trimmed.length > 0 ? trimmed : null
-}
-
-/**
- * Memeriksa rate limit, memotong teks jika terlalu panjang, mengirim ke antrean Ollama,
- * lalu menjadwalkan pengiriman balasan ke WhatsApp dengan jeda manusiawi.
+ * Memproses gabungan chat dari 1 pengirim:
+ * Cek anti-spam -> potong jika kepanjangan -> minta jawaban ke AI -> kirim balasan ke WA.
  */
 async function processCombinedMessage(
-    sock: ReturnType<typeof makeWASocket>,
+    sock: WhatsAppSocket,
     remoteJid: string,
     combinedText: string,
     quotedMessage: WAMessage
 ): Promise<void> {
+    // 1. Cek apakah pengirim mengirim terlalu banyak pesan dalam 1 menit
     const rateLimit = consumeRateLimit(remoteJid)
     if (!rateLimit.allowed) {
         const retryAfterSec = Math.max(1, Math.ceil(rateLimit.retryAfterMs / 1000))
-        console.warn(`[RATE_LIMIT] ${remoteJid} melewati batas (${RATE_LIMIT_MAX_REQUESTS} req/${RATE_LIMIT_WINDOW_MS / 1000}s). Coba lagi dalam ${retryAfterSec}s.`)
+        console.warn(
+            `[RATE_LIMIT] ${remoteJid} melewati batas (${RATE_LIMIT_MAX_REQUESTS} pesan/menit). ` +
+                `Tunggu ${retryAfterSec} detik.`
+        )
 
         if (rateLimit.shouldWarn) {
-            const warningText = `Mohon maaf, pesan Anda terlalu cepat. Silakan tunggu sekitar ${retryAfterSec} detik sebelum mengirim pesan lagi ya.`
+            const warningText =
+                `Mohon maaf, pesan Anda terlalu cepat. ` +
+                `Silakan tunggu sekitar ${retryAfterSec} detik sebelum mengirim pesan lagi ya.`
+
             try {
                 await enqueueWhatsAppReply(sock, remoteJid, warningText, quotedMessage, {
                     logLabel: 'RATE_LIMIT'
@@ -239,7 +307,7 @@ async function processCombinedMessage(
         return
     }
 
-    // Batasi maksimal 500 karakter pertama agar Ollama tidak memproses log/teks super panjang
+    // 2. Ambil maksimal 500 karakter pertama saja
     const truncatedMessage = combinedText.slice(0, MAX_INPUT_CHARS)
     console.log(`[IN] ${remoteJid}: ${truncatedMessage}`)
 
@@ -248,7 +316,7 @@ async function processCombinedMessage(
     let composingStartedAt = Date.now()
 
     try {
-        // Kirim ke antrean Ollama (concurrency = 1); tampilkan status "sedang mengetik..." saat giliran diproses
+        // 3. Masukkan ke antrean AI; tampilkan status "sedang mengetik..." saat gilirannya tiba
         const reply = await askLeAI(remoteJid, truncatedMessage, async () => {
             composingStartedAt = Date.now()
             try {
@@ -259,7 +327,7 @@ async function processCombinedMessage(
             }
         })
 
-        // Kirim balasan lewat antrean kirim terpisah agar jeda 3–5 detik tidak menahan antrean Ollama
+        // 4. Begitu jawaban AI selesai, langsung jadwalkan pengiriman ke WhatsApp
         await enqueueWhatsAppReply(sock, remoteJid, reply, quotedMessage, {
             composingStartedAt,
             clearTypingAfterSend: hasStartedComposing
@@ -268,7 +336,7 @@ async function processCombinedMessage(
     } catch (error) {
         console.error(`[ERROR] Gagal membalas ${remoteJid}:`, error)
     } finally {
-        // Pastikan status "sedang mengetik..." tidak menggantung jika Ollama atau pengiriman gagal
+        // Pengaman: kalau terjadi error di tengah jalan, pastikan tulisan "sedang mengetik..." dimatikan
         if (hasStartedComposing && !presenceCleared) {
             await sock.sendPresenceUpdate('paused', remoteJid).catch(() => undefined)
         }
@@ -276,90 +344,114 @@ async function processCombinedMessage(
 }
 
 /**
- * Mengumpulkan pesan beruntun dari pengirim yang sama (debounce).
- * Jika pengirim mengirim beberapa bubble dalam < 5 detik, timer di-reset dan teks digabungkan.
+ * Membuat timer hitung mundur 5 detik (DEBOUNCE_MS).
+ * Kalau selama 5 detik tidak ada bubble baru dari pengirim tersebut, semua bubble digabung dan diproses.
  */
-function queueIncomingMessage(
-    sock: ReturnType<typeof makeWASocket>,
-    m: WAMessage
-): void {
-    if (!isPrivateIncomingChat(m)) return
+function startDebounceTimer(sock: WhatsAppSocket, remoteJid: string): TimerHandle {
+    return setTimeout(() => {
+        const readyBuffer = pendingBuffers.get(remoteJid)
+        if (!readyBuffer) return
 
-    const remoteJid = m.key.remoteJid!
-    const text = extractMessageText(m)
-    if (!text) return
-
-    // Abaikan langsung pesan lanjutan dari nomor yang sedang dalam masa blokir rate limit
-    if (isInRateLimitCooldown(remoteJid)) {
-        return
-    }
-
-    // Jika pengirim masih punya timer aktif, batalkan timer lama dan tambahkan teks baru ke buffer
-    const existing = pendingBuffers.get(remoteJid)
-    if (existing) {
-        clearTimeout(existing.timer)
-        if (existing.totalChars < MAX_INPUT_CHARS) {
-            existing.messages.push(text)
-            existing.totalChars += text.length + 1
-        }
-        existing.lastMessage = m
-    } else {
-        pendingBuffers.set(remoteJid, {
-            messages: [text],
-            totalChars: text.length,
-            lastMessage: m,
-            timer: undefined as unknown as ReturnType<typeof setTimeout>
-        })
-    }
-
-    // Pasang timer baru: jika tidak ada pesan lanjutan dalam DEBOUNCE_MS, gabungkan semua bubble dan proses
-    const buffer = pendingBuffers.get(remoteJid)!
-    buffer.timer = setTimeout(() => {
         pendingBuffers.delete(remoteJid)
-        const combined = buffer.messages.join('\n')
-        void processCombinedMessage(sock, remoteJid, combined, buffer.lastMessage)
+        const combinedText = readyBuffer.messages.join('\n')
+        void processCombinedMessage(sock, remoteJid, combinedText, readyBuffer.lastMessage)
     }, DEBOUNCE_MS)
 }
 
 /**
- * Membuka koneksi ke WhatsApp menggunakan Baileys dan mendaftarkan event listener utama.
+ * Menangkap setiap pesan baru yang masuk dari WhatsApp lalu menampungnya ke buffer debounce.
  */
-async function connectToWhatsApp() {
-    // Simpan/muat sesi login WhatsApp di folder auth_info_baileys agar tidak perlu scan QR berulang
+function queueIncomingMessage(sock: WhatsAppSocket, m: WAMessage): void {
+    if (!isPrivateIncomingChat(m)) return
+
+    const remoteJid = m.key.remoteJid
+    if (!remoteJid) return
+
+    const text = extractMessageText(m)
+    if (!text) return
+
+    // Abaikan langsung jika nomor ini masih dalam masa tunggu blokir spam
+    if (isInRateLimitCooldown(remoteJid)) return
+
+    const existingBuffer = pendingBuffers.get(remoteJid)
+
+    if (existingBuffer) {
+        // Pengirim masih mengetik bubble sambungan: batalkan hitung mundur lama, lalu mulai 5 detik lagi
+        clearTimeout(existingBuffer.timer)
+
+        if (existingBuffer.totalChars < MAX_INPUT_CHARS) {
+            existingBuffer.messages.push(text)
+            existingBuffer.totalChars += text.length + 1
+        }
+
+        existingBuffer.lastMessage = m
+        existingBuffer.timer = startDebounceTimer(sock, remoteJid)
+    } else {
+        // Bubble pertama dari pengirim ini: buat tampungan baru dan mulai hitung mundur 5 detik
+        pendingBuffers.set(remoteJid, {
+            messages: [text],
+            totalChars: text.length,
+            lastMessage: m,
+            timer: startDebounceTimer(sock, remoteJid)
+        })
+    }
+}
+
+// ============================================================================
+// 8. BAGIAN E — KONEKSI UTAMA WHATSAPP (BAILEYS)
+// ============================================================================
+
+/** Mengecek apakah koneksi terputus karena akun di-logout dari aplikasi WhatsApp HP */
+function isLoggedOutError(error: unknown): boolean {
+    const boomError = error as Boom | undefined
+    const statusCode = boomError?.output?.statusCode
+    return statusCode === DisconnectReason.loggedOut
+}
+
+/**
+ * Membuka koneksi ke WhatsApp, menampilkan QR Code saat belum login,
+ * menyambung ulang otomatis jika internet putus, dan mendengarkan chat masuk.
+ */
+async function connectToWhatsApp(): Promise<void> {
+    // Simpan data sesi login di folder "auth_info_baileys" supaya tidak perlu scan QR terus-menerus
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys')
 
     const sock = makeWASocket({
         auth: state
     })
 
-    // Pantau status koneksi: tampilkan QR saat perlu login, dan reconnect otomatis jika terputus
+    // 1. Pantau perubahan status koneksi (muncul QR, tersambung, atau terputus)
     sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect, qr } = update
+
         if (qr) {
             qrcode.generate(qr, { small: true })
         }
+
         if (connection === 'close') {
-            const shouldReconnect =
-                (lastDisconnect?.error as Boom)?.output?.statusCode !== DisconnectReason.loggedOut
-            console.log('connection closed due to', lastDisconnect?.error, ', reconnecting:', shouldReconnect)
+            const shouldReconnect = !isLoggedOutError(lastDisconnect?.error)
+            console.log('Koneksi terputus karena:', lastDisconnect?.error, '| Sambung ulang:', shouldReconnect)
+
             if (shouldReconnect) {
-                connectToWhatsApp()
+                void connectToWhatsApp()
             }
         } else if (connection === 'open') {
-            console.log('opened connection')
+            console.log('Berhasil tersambung ke WhatsApp!')
         }
     })
 
-    // Tangani pesan baru yang masuk secara real-time ('notify')
+    // 2. Dengarkan pesan baru yang masuk secara real-time ('notify')
     sock.ev.on('messages.upsert', (event) => {
         if (event.type !== 'notify') return
-        for (const m of event.messages) {
-            queueIncomingMessage(sock, m)
+
+        for (const message of event.messages) {
+            queueIncomingMessage(sock, message)
         }
     })
 
-    // Simpan kredensial sesi setiap kali diperbarui oleh WhatsApp
+    // 3. Simpan pembaruan kunci sesi login setiap kali diperbarui otomatis oleh WhatsApp
     sock.ev.on('creds.update', saveCreds)
 }
 
-connectToWhatsApp()
+// Jalankan bot!
+void connectToWhatsApp()
