@@ -6,6 +6,11 @@
  * ============================================================================
  */
 
+import {
+    DEFAULT_MAX_HISTORY_MESSAGES,
+    getRecentHistory,
+    saveConversationTurn
+} from './history.ts'
 import { loadKnowledgePrompt } from './knowledge.ts'
 
 // ============================================================================
@@ -22,7 +27,7 @@ const OLLAMA_URL = process.env.OLLAMA_URL ?? 'http://localhost:11434/api/chat'
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:7b'
 const OLLAMA_KEEP_ALIVE = process.env.OLLAMA_KEEP_ALIVE ?? '30m' // Jaga model tetap siap di RAM selama 30 menit
 const OLLAMA_NUM_CTX = readPositiveInt(process.env.OLLAMA_NUM_CTX, 4096) // Kapasitas baca teks (token) sekali jalan
-const MAX_HISTORY_MESSAGES = 10 // Ingat maksimal 10 pesan terakhir per nomor (5 tanya + 5 jawab)
+const MAX_HISTORY_MESSAGES = DEFAULT_MAX_HISTORY_MESSAGES // Ingat maksimal 10 pesan terakhir per nomor di SQLite (5 tanya + 5 jawab)
 
 // ============================================================================
 // 2. TIPE DATA TYPESCRIPT
@@ -50,11 +55,10 @@ interface OllamaChatResponse {
 type OnStartCallback = () => Promise<void> | void
 
 // ============================================================================
-// 3. PENYIMPANAN RIWAYAT & ANTREAN AI (STATE)
+// 3. ANTREAN AI (STATE)
+// Catatan: Riwayat obrolan kini disimpan permanen di SQLite lewat history.ts,
+// sehingga tidak menumpuk di RAM dan tetap aman walaupun bot di-restart.
 // ============================================================================
-
-// Menyimpan riwayat obrolan masing-masing nomor WA supaya obrolannya nyambung
-const conversationHistory = new Map<string, ChatMessage[]>()
 
 // Antrean satu jalur (seperti antrean 1 kasir) supaya komputer lokal tidak kewalahan
 // jika ada beberapa orang nge-chat di detik yang bersamaan.
@@ -70,27 +74,6 @@ let requestQueue: Promise<void> = Promise.resolve()
 export async function loadSystemPrompt(): Promise<string> {
     const loaded = await loadKnowledgePrompt()
     return loaded.content
-}
-
-/**
- * Menyimpan pasangan chat pengguna & jawaban AI ke ingatan sementara.
- * Kalau sudah lebih dari 10 pesan, pesan paling lama dihapus supaya tidak menumpuk.
- */
-function saveToHistory(jid: string, userMessage: string, assistantReply: string): void {
-    const history = conversationHistory.get(jid) ?? []
-
-    history.push(
-        { role: 'user', content: userMessage },
-        { role: 'assistant', content: assistantReply }
-    )
-
-    // Buang pesan paling lama dari depan jika melebihi batas MAX_HISTORY_MESSAGES
-    if (history.length > MAX_HISTORY_MESSAGES) {
-        const excessCount = history.length - MAX_HISTORY_MESSAGES
-        history.splice(0, excessCount)
-    }
-
-    conversationHistory.set(jid, history)
 }
 
 /**
@@ -147,7 +130,7 @@ async function buildReadableOllamaError(response: Response): Promise<Error> {
  */
 async function requestOllama(jid: string, userMessage: string): Promise<string> {
     const systemPrompt = await loadSystemPrompt()
-    const history = conversationHistory.get(jid) ?? []
+    const history = getRecentHistory(jid, MAX_HISTORY_MESSAGES)
 
     // Susun urutan pesan: [1] Identitas/Pengetahuan -> [2] Obrolan Sebelumnya -> [3] Chat Terbaru
     const messagesForAI: ChatMessage[] = [
@@ -193,7 +176,7 @@ async function requestOllama(jid: string, userMessage: string): Promise<string> 
         return 'Maaf, saya belum bisa memproses pesan tersebut saat ini.'
     }
 
-    saveToHistory(jid, userMessage, cleanReply)
+    saveConversationTurn(jid, userMessage, cleanReply, MAX_HISTORY_MESSAGES)
     return cleanReply
 }
 

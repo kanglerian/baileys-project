@@ -9,9 +9,11 @@ Dokumentasi pribadi ini merangkum cara kerja bot WhatsApp berbasis **Baileys** (
 | File / Folder | Fungsi Utama |
 | :--- | :--- |
 | `index.ts` | Mengelola koneksi WhatsApp (Baileys), menyaring pesan masuk, *rate limit* per nomor, *debounce* 5 detik untuk bubble chat beruntun, memotong pesan panjang, lalu mengirim balasan melalui antrean kirim (`sendQueue`). |
-| `ollama.ts` | Mengelola antrean request ke Ollama (`concurrency = 1` tanpa `sleep` penghambat), riwayat chat per pengirim, pembersihan Markdown, dan pemanggilan `/api/chat`. |
+| `ollama.ts` | Mengelola antrean request ke Ollama (`concurrency = 1` tanpa `sleep` penghambat), pembersihan Markdown, dan pemanggilan `/api/chat`. |
+| `history.ts` | Menyimpan dan mengambil riwayat percakapan permanen per pengirim (maksimal 10 pesan terakhir) menggunakan SQLite bawaan Node.js (`node:sqlite`) agar tetap ingat setelah bot di-restart. |
 | `knowledge.ts` | Membaca dan menggabungkan semua file `*.md` dari folder `knowledge/` secara urut nomor (`01`, `02`, dst.) dengan cache *hot-reload* berbasis waktu ubah file (`mtime`). |
 | `knowledge/` | Folder berisi catatan pengetahuan asisten (`01-identitas.md`, `02-faq.md`, dst.) yang bisa ditambah atau diedit kapan saja tanpa restart bot. |
+| `data/` | Folder otomatis tempat menyimpan file database riwayat obrolan (`chat-history.sqlite`). |
 | `auth_info_baileys/` | Menyimpan kredensial sesi login WhatsApp agar tidak perlu scan QR berulang kali. |
 | `package.json` | Daftar dependensi dan script (`npm start` dan `npm run dev`). |
 
@@ -51,9 +53,9 @@ Pesan WhatsApp masuk (messages.upsert)
   ▼
 [6] Panggil Ollama (`requestOllama`)
     - Muat gabungan file `knowledge/*.md` via `knowledge.ts` (pakai cache memori jika tidak ada file yang berubah)
-    - Gabungkan dengan maksimal 10 pesan riwayat terakhir (`MAX_HISTORY_MESSAGES = 10`)
+    - Ambil maksimal 10 pesan riwayat terakhir dari SQLite via `history.ts` (`MAX_HISTORY_MESSAGES = 10`)
     - Kirim ke `http://localhost:11434/api/chat` dengan `keep_alive: '30m'`, `num_ctx: 4096`, `num_predict: 200`, dan `stream: false`
-    - Bersihkan format Markdown (`sanitizeForWhatsApp`) dan simpan ke riwayat (`appendHistory`)
+    - Bersihkan format Markdown (`cleanMarkdownForWhatsApp`) dan simpan pasang tanya-jawab ke SQLite (`saveConversationTurn`)
   │
   ▼
 [7] Antrean Kirim WhatsApp (`enqueueWhatsAppReply` di `index.ts`)
@@ -98,8 +100,9 @@ Supaya pengetahuan AI mudah ditambah tanpa menumpuk di satu file:
 - `knowledge.ts` menyimpan hasil gabungan di memori dan mengecek *fingerprint* (`nama + ukuran + waktu edit`). Jika file tidak berubah, bot langsung memakai cache; jika ada file diedit/ditambah/dihapus, bot otomatis memuat ulang **tanpa perlu restart**.
 - Disertai batas aman karakter (`MAX_KNOWLEDGE_CHARS = 14_000`) dan `num_ctx = 4096` di Ollama agar pengetahuan tambahan tidak memotong instruksi utama maupun riwayat chat.
 
-### G. Sliding-Window History & `num_predict` (`ollama.ts`)
-- `conversationHistory` menyimpan riwayat per `jid` maksimal `10` item (`MAX_HISTORY_MESSAGES = 10`, yaitu 5 pasang pesan user + assistant). Pesan terlama otomatis dibuang dengan `history.splice(...)`.
+### G. Sliding-Window History Permanen SQLite & `num_predict` (`history.ts` & `ollama.ts`)
+- `history.ts` menyimpan riwayat per `jid` ke database SQLite lokal (`data/chat-history.sqlite`) memakai modul bawaan `node:sqlite` dengan mode `WAL` (cepat, tahan restart mendadak, dan tanpa library tambahan).
+- Setiap nomor dibatasi maksimal `10` item (`MAX_HISTORY_MESSAGES = 10`, yaitu 5 pasang pesan `user` + `assistant`). Pesan ke-11 dan seterusnya langsung dihapus otomatis di dalam transaksi SQLite yang sama sehingga ukuran database dan pemakaian RAM tetap sangat ringan.
 - `num_predict: 200` membatasi panjang output token dari Ollama agar waktu generasi tiap balasan tetap terukur.
 
 ---
@@ -121,5 +124,6 @@ Konfigurasi opsional via *environment variable*:
 - `OLLAMA_MODEL`: default `qwen2.5:7b`
 - `OLLAMA_NUM_CTX`: default `4096` (kapasitas baca konteks token di Ollama)
 - `OLLAMA_KEEP_ALIVE`: default `30m` (menjaga model tetap siap di RAM selama 30 menit)
+- `CHAT_HISTORY_DB`: default `data/chat-history.sqlite` (lokasi file database SQLite riwayat chat)
 
 Saat pertama kali dijalankan (atau saat sesi belum tersimpan di `auth_info_baileys/`), QR code akan muncul di terminal untuk di-scan melalui aplikasi WhatsApp.

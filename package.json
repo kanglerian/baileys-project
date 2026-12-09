@@ -12,6 +12,12 @@
   "author": "",
   "license": "ISC",
   "type": "module",
+  "nodemonConfig": {
+    "ignore": [
+      "data/*",
+      "auth_info_baileys/*"
+    ]
+  },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
     "@whiskeysockets/baileys": "^7.0.1",
